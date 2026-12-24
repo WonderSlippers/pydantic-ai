@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import json
 import re
 import sys
@@ -20,11 +21,12 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import Workspace
 from pydantic_ai.workspaces.windows import WindowsWorkspaceBackend
-from pydantic_ai_harness import Coder
+from pydantic_ai_harness import Coder, WorkLog
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.shell import Shell, ShellToolset
 from pydantic_ai_harness.shell._jobs import JobClaimedError
 from pydantic_ai_harness.tool_output_limits import Band, Spill, ToolOutputLimits, WorkspaceOverflowStore
+from pydantic_ai_harness.work_log import WorkspaceWorkLogStore
 
 from .._tool_calls import call_tool, call_tools
 
@@ -373,3 +375,38 @@ class TestToolOutputLimitsOnWindows:
         assert 'line 100' in result.output
         assert 'Tool output too large' not in result.output
         assert await WorkspaceOverflowStore().read(Workspace(WindowsWorkspaceBackend(work)), handle) == payload.encode()
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='runs against WindowsWorkspaceBackend')
+class TestWorkLogOnWindows:
+    async def test_real_windows_workspace_work_log_round_trip(self, tmp_path: Path) -> None:
+        work = tmp_path / 'work'
+        work.mkdir()
+        conversation_id = 'win-conv'
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            has_tool_return = any(isinstance(part, ToolReturnPart) for msg in messages for part in msg.parts)
+            if has_tool_return:
+                return ModelResponse(parts=[TextPart('done')])
+            return ModelResponse(parts=[ToolCallPart('lookup', {'city': 'Munich'})])
+
+        store = WorkspaceWorkLogStore()
+        agent = Agent(FunctionModel(respond), capabilities=[WorkLog(store), WindowsWorkspace(work)])
+
+        @agent.tool_plain
+        def lookup(city: str) -> str:
+            return f'sunny in {city}'
+
+        await agent.run('Munich?', conversation_id=conversation_id)
+
+        digest = hashlib.sha256(conversation_id.encode()).hexdigest()
+        log_dir = work / '.pydantic-ai-harness' / 'work-log' / digest
+        assert len(list(log_dir.iterdir())) == 2
+        assert (work / '.pydantic-ai-harness' / '.gitignore').read_text() == '*\n'
+
+        cold = WorkspaceWorkLogStore()
+        workspace = Workspace(WindowsWorkspaceBackend(work))
+        entries = await cold.read(workspace, conversation_id)
+        assert [entry['content'] for entry in entries] == ['sunny in Munich', 'done']
+        assert await cold.append(workspace, conversation_id, entries[1]) == 2
+        assert len(list(log_dir.iterdir())) == 2

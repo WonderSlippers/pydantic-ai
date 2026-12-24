@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import ntpath
 import os
 import re
 import shutil
 from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
+from typing import Literal
 
 import anyio
 import pytest
@@ -40,7 +42,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.tools import DeferredToolRequests, ToolDefinition
-from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace, WorkspaceError
+from pydantic_ai.workspaces import FileEntry, LocalWorkspaceBackend, Workspace, WorkspaceError, WorkspaceRef
 from pydantic_ai_harness import CodeMode, ToolBridge, ToolOutputLimits, WorkLog
 from pydantic_ai_harness.compaction import ResetNoticePart
 from pydantic_ai_harness.tool_output_limits import Band, LocalFileOverflowStore, Truncate
@@ -1675,3 +1677,98 @@ class TestWorkLogStores:
         (logs / _name('log')).symlink_to(tmp_path / 'moved')
         with pytest.raises(WorkspaceError, match='is a symlink'):
             await store.read(workspace, 'log')
+
+
+class _InMemoryWindowsBackend:
+    """Minimal `'windows'` workspace backend so Windows `WorkspaceWorkLogStore` path logic runs on every CI platform."""
+
+    workspace_platform: Literal['posix', 'windows'] = 'windows'
+
+    def __init__(self, root: str = 'C:\\Users\\Dev\\Project') -> None:
+        self._root = root
+        self.files: dict[str, tuple[str, bytes]] = {}
+        self.symlinks: dict[str, str] = {}
+
+    @property
+    def ref(self) -> WorkspaceRef:
+        return WorkspaceRef(provider='windows', id=self._root)
+
+    def _key(self, path: str) -> str:
+        return ntpath.normcase(ntpath.normpath(path))
+
+    async def working_dir(self) -> str:
+        return self._root
+
+    async def realpath(self, path: str) -> str:
+        key = self._key(path)
+        if key in self.symlinks:
+            return self.symlinks[key]
+        return ntpath.normpath(path)
+
+    async def make_dir(self, path: str) -> None:
+        return None
+
+    async def exists(self, path: str) -> bool:
+        return self._key(path) in self.files
+
+    async def read_bytes(self, path: str) -> bytes:
+        key = self._key(path)
+        if key not in self.files:
+            raise FileNotFoundError(path)  # pragma: no cover
+        return self.files[key][1]
+
+    async def write_bytes(self, path: str, data: bytes) -> None:
+        normalized = ntpath.normpath(path)
+        self.files[self._key(normalized)] = (normalized, data)
+
+    async def stat(self, path: str) -> FileEntry:
+        raise NotImplementedError  # pragma: no cover
+
+    async def list_dir(self, path: str) -> Sequence[FileEntry]:
+        dir_key = self._key(path)
+        entries: list[FileEntry] = []
+        for file_path, data in self.files.values():
+            if self._key(ntpath.dirname(file_path)) == dir_key:
+                entries.append(FileEntry(name=ntpath.basename(file_path), path=file_path, is_dir=False, size=len(data)))
+        return entries
+
+    async def remove(self, path: str) -> None:
+        raise NotImplementedError  # pragma: no cover
+
+
+class TestWindowsWorkspaceWorkLogStore:
+    async def test_windows_paths_append_read_and_idempotency(self) -> None:
+        backend = _InMemoryWindowsBackend('C:\\Users\\Dev\\Project')
+        workspace = Workspace(backend)
+        store = WorkspaceWorkLogStore()
+
+        assert await store.read(workspace, 'conv') == []
+        assert [await store.append(workspace, 'conv', _record(key)) for key in ('k1', 'k2', 'k1')] == [1, 2, 1]
+
+        cold = WorkspaceWorkLogStore()
+        assert [(entry['seq'], entry['key']) for entry in await cold.read(workspace, 'conv')] == [(1, 'k1'), (2, 'k2')]
+        assert [entry['key'] for entry in await cold.read(workspace, 'conv', 1, 2)] == ['k1']
+        assert await cold.append(workspace, 'conv', _record('k3')) == 3
+        assert [entry['key'] for entry in await store.read(workspace, 'conv')] == ['k1', 'k2', 'k3']
+
+    async def test_windows_symlinks_are_refused(self) -> None:
+        backend = _InMemoryWindowsBackend('C:\\Users\\Dev\\Project')
+        workspace = Workspace(backend)
+        log_dir = f'C:\\Users\\Dev\\Project\\.pydantic-ai-harness\\work-log\\{_name("linked")}'
+        backend.symlinks[ntpath.normcase(log_dir)] = 'C:\\Users\\Dev\\Elsewhere'
+        with pytest.raises(WorkspaceError, match='is a symlink'):
+            await WorkspaceWorkLogStore().append(workspace, 'linked', _record('k1'))
+
+        store = WorkspaceWorkLogStore()
+        await store.append(workspace, 'conv', _record('k1'))
+        linked_entry = (
+            f'C:\\Users\\Dev\\Project\\.pydantic-ai-harness\\work-log\\{_name("conv")}\\{_entry_name(2, "k2")}'
+        )
+        backend.symlinks[ntpath.normcase(linked_entry)] = 'C:\\Users\\Dev\\target.json'
+        with pytest.raises(WorkspaceError, match='is a symlink'):
+            await store.append(workspace, 'conv', _record('k2'))
+
+        conv_dir = f'C:\\Users\\Dev\\Project\\.pydantic-ai-harness\\work-log\\{_name("conv")}'
+        backend.symlinks[ntpath.normcase(conv_dir)] = 'C:\\Users\\Dev\\Moved'
+        with pytest.raises(WorkspaceError, match='is a symlink'):
+            await store.read(workspace, 'conv')

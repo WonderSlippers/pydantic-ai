@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import hashlib
 import os
-import posixpath
 import re
 import weakref
 from collections import OrderedDict
@@ -413,7 +412,9 @@ class WorkspaceWorkLogStore:
         """
         workspace = self._workspace or workspace
         directory = await self._directory(workspace, log_id)
-        if await workspace.realpath(directory.path) != directory.real_path:
+        if workspace.paths.normcase(await workspace.realpath(directory.path)) != workspace.paths.normcase(
+            directory.real_path
+        ):
             raise WorkspaceError(f'`{self.locate(log_id)}` in the workspace is a symlink, so it is not used.')
         listed = [
             (int(match[1]), entry.path)
@@ -423,7 +424,7 @@ class WorkspaceWorkLogStore:
         paths = sorted((seq, path) for seq, path in listed if start <= seq and (stop is None or seq < stop))
         entries: list[WorkLogEntry] = []
         for _, listed_path in paths:
-            path = await self._entry_path(workspace, directory, log_id, posixpath.basename(listed_path))
+            path = await self._entry_path(workspace, directory, log_id, workspace.paths.basename(listed_path))
             # An entry a crash cut short was never fully written.
             if (entry := _parse_entry(await workspace.read_bytes(path))) is not None:
                 entries.append(entry)
@@ -435,8 +436,9 @@ class WorkspaceWorkLogStore:
         A symlink planted under an entry's name could carry a write out of the store directory, or a read to another
         log's entry.
         """
-        path = posixpath.join(directory.path, name)
-        if await workspace.realpath(path) != posixpath.join(directory.real_path, name):
+        paths = workspace.paths
+        path = paths.join(directory.path, name)
+        if paths.normcase(await workspace.realpath(path)) != paths.normcase(paths.join(directory.real_path, name)):
             raise WorkspaceError(f'`{self.locate(log_id)}{name}` in the workspace is a symlink, so it is not used.')
         return path
 
@@ -447,12 +449,15 @@ class WorkspaceWorkLogStore:
         """
         directories = self._directories.setdefault(workspace, _RecentLogs())
         if (directory := directories.get(log_id)) is None:
+            paths = workspace.paths
             base = await metadata_dir(workspace, WORK_LOG_DIR)
             await restrict_metadata_dir(workspace)
-            path = posixpath.join(base, file_name(log_id))
+            path = paths.join(base, file_name(log_id))
             await workspace.make_dir(path)
             real_path = await workspace.realpath(path)
-            if real_path != posixpath.join(await workspace.realpath(base), file_name(log_id)):
+            if paths.normcase(real_path) != paths.normcase(
+                paths.join(await workspace.realpath(base), file_name(log_id))
+            ):
                 raise WorkspaceError(f'`{self.locate(log_id)}` in the workspace is a symlink, so it is not used.')
             directory = directories[log_id] = _LogDirectory(path, real_path)
         else:
